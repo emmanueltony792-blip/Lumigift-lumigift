@@ -2,57 +2,18 @@ import type { NextAuthOptions } from "next-auth";
 import CredentialsProvider from "next-auth/providers/credentials";
 import { headers } from "next/headers";
 import { verifyOtpSchema } from "@/types/schemas";
-import { serverConfig } from "@/server/config";
 import pool from "@/lib/db";
-import { sendNewDeviceAlert } from "@/lib/sms";
-import { getCountryFromIp } from "@/lib/device";
 import { createHash } from "crypto";
 import { normalizePhone } from "@/lib/phone";
 import { verifyOtp } from "@/lib/otp";
 import { serviceLogger } from "@/lib/logger";
 import { jwtRotationOptions } from "@/lib/jwt-rotation";
+import { checkLoginAnomaly, recordOtpFailure } from "@/server/services/device-anomaly.service";
 
 const log = serviceLogger("auth");
 
 function fingerprintFromHeaders(ua: string, lang: string, enc: string): string {
   return createHash("sha256").update(`${ua}|${lang}|${enc}`).digest("hex");
-}
-
-async function handleDeviceCheck(
-  userId: string,
-  phone: string,
-  fingerprint: string,
-  ip: string
-): Promise<void> {
-  const { rows } = await pool.query(
-    "SELECT 1 FROM known_devices WHERE user_id = $1 AND fingerprint = $2",
-    [userId, fingerprint]
-  );
-
-  if (rows.length === 0) {
-    // New device — register it and send alert
-    await pool.query(
-      `INSERT INTO known_devices (user_id, fingerprint)
-       VALUES ($1, $2)
-       ON CONFLICT (user_id, fingerprint) DO UPDATE SET last_seen_at = NOW()`,
-      [userId, fingerprint]
-    );
-
-    const [country] = await Promise.all([getCountryFromIp(ip)]);
-    const time = new Date().toUTCString();
-    const reportUrl = `${serverConfig.app.url}/api/v1/auth/report-login?uid=${encodeURIComponent(userId)}&fp=${encodeURIComponent(fingerprint)}`;
-
-    // Fire-and-forget — don't block login on SMS failure
-    sendNewDeviceAlert(phone, { time, country, reportUrl }).catch((err) =>
-      log.error({ err }, "sendNewDeviceAlert failed")
-    );
-  } else {
-    // Known device — refresh last_seen_at
-    await pool.query(
-      "UPDATE known_devices SET last_seen_at = NOW() WHERE user_id = $1 AND fingerprint = $2",
-      [userId, fingerprint]
-    );
-  }
 }
 
 const isProd = process.env.NODE_ENV === "production";
@@ -109,6 +70,29 @@ export const authOptions: NextAuthOptions = {
 
         const result = await verifyOtp(phone, parsed.data.otp);
         if (!result.success) {
+          // Track OTP failure for brute-force detection (fire-and-forget).
+          try {
+            const reqHeaders = await headers();
+            const ua = reqHeaders.get("user-agent") ?? "";
+            const lang = reqHeaders.get("accept-language") ?? "";
+            const enc = reqHeaders.get("accept-encoding") ?? "";
+            const fingerprint = fingerprintFromHeaders(ua, lang, enc);
+            const ip = reqHeaders.get("x-forwarded-for")?.split(",")[0].trim() ?? "unknown";
+
+            // Look up userId for this phone to attribute the failure.
+            const { rows: failRows } = await pool.query<{ id: string }>(
+              "SELECT id FROM users WHERE phone = $1",
+              [phone]
+            );
+            if (failRows.length > 0) {
+              await checkLoginAnomaly(failRows[0].id, phone, fingerprint, ip, true);
+            } else {
+              // Unknown phone — still count fingerprint failures.
+              await recordOtpFailure(fingerprint);
+            }
+          } catch (err) {
+            log.error({ err }, "OTP failure anomaly tracking error");
+          }
           // Throw so NextAuth surfaces the message; locked === true means HTTP 429 semantics.
           throw new Error(result.message);
         }
@@ -120,7 +104,7 @@ export const authOptions: NextAuthOptions = {
         if (rows.length === 0) return null;
         const user = rows[0];
 
-        // Device fingerprint check
+        // Anomaly detection: new device, new country, brute-force (success path)
         try {
           const reqHeaders = await headers();
           const ua = reqHeaders.get("user-agent") ?? "";
@@ -129,10 +113,21 @@ export const authOptions: NextAuthOptions = {
           const ip = reqHeaders.get("x-forwarded-for")?.split(",")[0].trim() ?? "unknown";
           const fingerprint = fingerprintFromHeaders(ua, lang, enc);
 
-          await handleDeviceCheck(user.id, user.phone, fingerprint, ip);
+          const anomaly = await checkLoginAnomaly(user.id, user.phone, fingerprint, ip, false);
+
+          if (anomaly.accountLocked) {
+            throw new Error("Account locked due to too many failed OTP attempts.");
+          }
+
+          // If a new-country anomaly requires OTP re-verification, signal it
+          // via the token so the session callback can surface it.
+          if (anomaly.requiresReauth) {
+            (user as Record<string, unknown>).requiresReauth = true;
+          }
         } catch (err) {
-          // Never block login due to device-check errors
-          log.error({ err }, "device check error");
+          // Never block login due to anomaly-check errors unless it's intentional
+          if (err instanceof Error && err.message.startsWith("Account locked")) throw err;
+          log.error({ err }, "anomaly check error");
         }
 
         return user;
