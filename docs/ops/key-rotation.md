@@ -159,3 +159,105 @@ If the key is suspected to be compromised, follow the same steps but with urgenc
 - `docs/ops/runbook.md` — General incident response
 - `docs/adr/0001-blockchain-stellar-soroban.md` — Stellar architecture decisions
 - `.env.example` — Environment variable reference
+
+---
+
+# JWT and CSRF Secret Rotation Procedure
+
+**Applies to:** `NEXTAUTH_SECRET` and `CSRF_SECRET` — the HMAC signing secrets for
+NextAuth JWTs and CSRF double-submit cookies.
+
+## Overview
+
+These secrets are rotated on a 90-day schedule (and on-demand if suspected compromised)
+using the automated CI workflow `.github/workflows/secret-rotation.yml`.
+
+## Rotation Design: Dual-Read / Zero-Downtime
+
+### NEXTAUTH_SECRET
+
+NextAuth signs session JWTs with `NEXTAUTH_SECRET`. When rotated:
+
+1. The old secret is preserved as `NEXTAUTH_SECRET_PREVIOUS`.
+2. `src/lib/jwt-rotation.ts` decodes tokens signed with either secret.
+3. Only tokens signed with the **previous** secret and issued within the last
+   `NEXTAUTH_ROTATION_GRACE_HOURS` (default 48 h) are accepted.
+4. After 48 hours, `NEXTAUTH_SECRET_PREVIOUS` can be cleared.
+
+### CSRF_SECRET
+
+CSRF tokens include their own HMAC and timestamp. The token TTL is 24 hours.
+On rotation, tokens issued with the old secret expire naturally within 24 h.
+No dual-read is needed; sessions re-request a CSRF token on the next mutation.
+
+## Automated Rotation (CI)
+
+The workflow `.github/workflows/secret-rotation.yml`:
+
+1. Triggers on-demand (`workflow_dispatch`) or on a 90-day schedule.
+2. Generates new 64-byte hex secrets via `crypto.randomBytes(64)`.
+3. Updates Vercel environment variables:
+   - `NEXTAUTH_SECRET_PREVIOUS` ← old `NEXTAUTH_SECRET`
+   - `NEXTAUTH_SECRET` ← new secret
+   - `CSRF_SECRET` ← new secret
+   - `NEXTAUTH_ROTATION_GRACE_HOURS` = 48
+4. Triggers a Vercel redeployment via deploy hook.
+5. Waits for `/api/health` to return 200 (up to 5 minutes).
+6. Runs a smoke test: verifies authenticated API calls succeed.
+7. Writes a `device_anomaly`-style audit entry via `/api/v1/admin/audit-rotation`.
+
+## Required GitHub Secrets
+
+| Secret                   | Purpose                                           |
+| ------------------------ | ------------------------------------------------- |
+| `VERCEL_TOKEN`           | Vercel API token                                  |
+| `VERCEL_ORG_ID`          | Vercel organisation ID                            |
+| `VERCEL_PROJECT_ID`      | Vercel project ID                                 |
+| `VERCEL_DEPLOY_HOOK_URL` | Vercel deploy hook URL                            |
+| `SMOKE_TEST_TOKEN`       | Bearer token for the post-rotation smoke test     |
+| `LUMIGIFT_API_URL`       | Production base URL (e.g. `https://lumigift.com`) |
+| `ROTATION_AUDIT_API_KEY` | Key to authenticate the audit-log write           |
+
+## Manual Rotation (Emergency)
+
+If the CI workflow is unavailable or the secret is confirmed compromised:
+
+```bash
+# 1. Generate new secrets
+NEW_NEXTAUTH=$(node -e "process.stdout.write(require('crypto').randomBytes(64).toString('hex'))")
+NEW_CSRF=$(node -e "process.stdout.write(require('crypto').randomBytes(64).toString('hex'))")
+
+# 2. Update Vercel (preserving old value)
+OLD_NEXTAUTH=$(vercel env ls production | grep NEXTAUTH_SECRET | awk '{print $2}')
+vercel env add NEXTAUTH_SECRET_PREVIOUS production <<< "$OLD_NEXTAUTH"
+vercel env rm NEXTAUTH_SECRET production && vercel env add NEXTAUTH_SECRET production <<< "$NEW_NEXTAUTH"
+vercel env rm CSRF_SECRET production && vercel env add CSRF_SECRET production <<< "$NEW_CSRF"
+
+# 3. Redeploy
+vercel --prod
+
+# 4. Verify health
+curl https://lumigift.com/api/health
+```
+
+## Audit Log
+
+Every JWT/CSRF rotation must be recorded. Append an entry to `docs/ops/key-rotation-log.md`:
+
+```markdown
+## JWT/CSRF Rotation — YYYY-MM-DD
+
+- Rotated by: [engineer name or "CI automated"]
+- Reason: [scheduled / suspected compromise / other]
+- Run URL: [GitHub Actions run URL]
+- Secrets rotated: NEXTAUTH_SECRET, CSRF_SECRET
+- Deployment healthy: [yes/no]
+- NEXTAUTH_SECRET_PREVIOUS grace expires: [timestamp + 48h]
+```
+
+## Related Documents
+
+- `docs/ops/key-rotation-log.md` — Rotation history
+- `src/lib/jwt-rotation.ts` — JWT dual-read implementation
+- `src/lib/csrf.ts` — CSRF token generation and verification
+- `.github/workflows/secret-rotation.yml` — Automated rotation workflow

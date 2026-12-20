@@ -9,7 +9,9 @@ export type AuditEventType =
   | "gift_claimed"
   | "gift_cancelled"
   | "payment_failed"
-  | "gift_refunded";
+  | "gift_refunded"
+  | "device_anomaly"
+  | "secret_rotated";
 
 export interface AuditLogEntry {
   eventType: AuditEventType;
