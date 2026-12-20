@@ -212,6 +212,8 @@ export function CreateGiftForm() {
           rows={3}
           placeholder="Write something heartfelt…"
           error={errors.message?.message}
+          showCharCount
+          maxLength={500}
           {...register("message")}
         />
 
@@ -237,7 +239,7 @@ export function CreateGiftForm() {
             </div>
           </div>
         </div>
-      </Dialog>
+      )}
     </>
   );
 }

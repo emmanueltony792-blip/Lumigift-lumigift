@@ -1,0 +1,38 @@
+/**
+ * Character counter displayed below a Textarea when showCharCount is true.
+ *
+ * Colour states:
+ *   default → --color-text-muted   (< 80 % of limit)
+ *   amber   → --color-warning      (≥ 80 % of limit)
+ *   red     → --color-error        (≥ 95 % of limit)
+ *
+ * Colour transitions respect prefers-reduced-motion: when the user has
+ * requested reduced motion, we skip the transition entirely.
+ */
+.charCounter {
+  display: block;
+  margin-top: 0.25rem;
+  font-size: var(--text-xs);
+  color: var(--color-text-muted);
+  text-align: right;
+  /* Default: smooth colour transition */
+  transition: color var(--transition-base);
+}
+
+/* Amber state: approaching limit (≥ 80 %) */
+.amber {
+  color: var(--color-warning);
+}
+
+/* Red state: near limit (≥ 95 %) */
+.red {
+  color: var(--color-error);
+  font-weight: var(--font-medium);
+}
+
+/* Respect prefers-reduced-motion: disable the colour transition */
+@media (prefers-reduced-motion: reduce) {
+  .charCounter {
+    transition: none;
+  }
+}
